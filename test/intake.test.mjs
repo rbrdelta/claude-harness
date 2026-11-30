@@ -122,6 +122,20 @@ test('intake: an on-file id that is not in the context is flagged', () => {
   assert.ok(outcomes.find(o => o.id === '2026-11-20#4').flags.includes('on-file id not found'));
 });
 
+test('intake: his words already copied into an open work item or ask are on file, so nothing new is placed (11-30)', () => {
+  const items = mod.prepareItems(BUNDLE, '2026-11-20');
+  const filed = [{ id: 'dddddddddddd', text: 'Three-month plan session\nInput from his note, his words: "What if a tool could read the text for you when you don\'t have time to read?" Bring it in.' }];
+  const routes = [{ id: '2026-11-20#1', routes: ['D', 'E'], title: 'Narrate papers', quote: 'What if a tool could read the text for you when you don’t have time to read?' }];
+  const o = mod.checkRoutes(items, routes, { work_items: [], open_asks: [] }, null, null, filed).outcomes[0];
+  assert.match(o.exists, /^dddddddddddd/);
+  assert.ok(!o.flags.includes('on-file id not found'));
+  assert.deepEqual(mod.planApply([o]).asks, [], 'no ask placed');
+  assert.deepEqual(mod.planApply([o]).items, [], 'no item placed');
+  // Without a match, or with a short quote, the router's route stands.
+  assert.equal(mod.checkRoutes(items, routes, null, null, null, []).outcomes[0].exists, '');
+  assert.equal(mod.findFiled('read the text', [{ id: 'x', text: 'read the text for you' }]), '', 'short quotes never match');
+});
+
 test('intake: a G the record does not confirm is raised, never kept as handled', () => {
   const items = mod.prepareItems(BUNDLE, '2026-11-20');
   const routes = [

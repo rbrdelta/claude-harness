@@ -5,6 +5,7 @@
 // The router (an Opus pass, triggers/intake/prompt.md) only proposes routes. This script does everything
 // deterministic around it:
 //   prepare <bundle.json> <dir>       items.json (ids, secrets redacted) + context.json (work items, asks, recent outcomes)
+//                                     + filed.json (full text of open items and asks, for the on-file check; router never reads it)
 //   check <dir>                       validate routes.json against items.json -> checked.json; nothing is ever dropped:
 //                                     an item the router skipped or a quote that is not his exact words is flagged
 //   record <dir> [--mode preview]     append to ~/.claude/intake/outcomes.jsonl and rewrite the vault note
@@ -70,9 +71,30 @@ function buildContext(now = Date.now()) {
   return { work_items: items, open_asks: asks, recent_outcomes: outcomes };
 }
 
+// The full text of every open work item and ask (detail included), for the deterministic on-file check in checkRoutes.
+// Kept out of context.json so the router's input stays small; the router only sees titles (11-30: a phone-note line
+// the PM run had already copied into a work item's detail came back to Daniel as a new ask).
+function buildFiled() {
+  const backlog = ds(['backlog', '--json']);
+  const items = (Array.isArray(backlog) ? backlog : backlog?.tasks || backlog?.items || [])
+    .filter(t => t.status !== 'dropped' && t.status !== 'done')
+    .map(t => ({ id: t.id, text: [t.text, t.detail, t.next].filter(Boolean).join('\n') }));
+  const asks = (ds(['asks', '--json']) || []).map(a => ({ id: a.id, text: [a.text, a.unlocks].filter(Boolean).join('\n') }));
+  return [...items, ...asks];
+}
+
+// His words already copied into an open work item or ask: that piece is on file, whatever the router said.
+// Only quotes of 30+ characters count, so a short common phrase never matches by chance.
+export function findFiled(quote, filed) {
+  const q = norm(quote).replace(/\s*(\.\.\.|…)\s*$/, '').toLowerCase();
+  if (q.length < 30 || !Array.isArray(filed)) return '';
+  const hit = filed.find(f => norm(f.text).toLowerCase().includes(q));
+  return hit ? hit.id : '';
+}
+
 // ---- check ----
-export function checkRoutes(items, routes, context = null, gcheck = null, evidence = null) {
-  const known = context ? new Set([...(context.work_items || []).map(t => t.id), ...(context.open_asks || []).map(x => x.id)]) : null;
+export function checkRoutes(items, routes, context = null, gcheck = null, evidence = null, filed = null) {
+  const known = context ? new Set([...(context.work_items || []).map(t => t.id), ...(context.open_asks || []).map(x => x.id), ...(Array.isArray(filed) ? filed : []).map(f => f.id)]) : null;
   const gby = new Map((Array.isArray(gcheck) ? gcheck : []).map(g => [g.id, g]));
   const noRecord = new Set((Array.isArray(evidence) ? evidence : []).filter(e => !e.what_happened_after).map(e => e.id));
   const byId = new Map(items.map(i => [i.id, i]));
@@ -90,6 +112,11 @@ export function checkRoutes(items, routes, context = null, gcheck = null, eviden
       quote = '';
     }
     if (item.secret_removed && !flags.includes('secret')) flags.push('secret');
+    let exists = r.exists || '';
+    if (!exists && quote && rs.some(x => ['A', 'B', 'D'].includes(x))) {
+      const hit = findFiled(quote, filed);
+      if (hit) { exists = `${hit} (his words are already in it)`; flags.push('on file: his words found in an open work item or ask'); }
+    }
     // "On file" must point at something that exists (round 2, rule 11).
     const cited = String(r.exists || '').match(/\b[0-9a-f]{12}\b/g) || [];
     if (known && cited.some(id => !known.has(id))) { flags.push('on-file id not found'); problems.push(`${r.id}: cites ${cited.filter(id => !known.has(id)).join(', ')} not in context`); }
@@ -111,7 +138,7 @@ export function checkRoutes(items, routes, context = null, gcheck = null, eviden
     out.push({ id: r.id, source: item.source, where: item.where, written: item.written, routes: rs.slice(0, 2),
       ...(r.kind ? { kind: r.kind } : {}), ...(r.bundle ? { bundle: r.bundle } : {}),
       title: redact(r.title || '').text.slice(0, 120), quote: quote.slice(0, 400), where_to: r.where_to || '', owner: r.owner || '',
-      exists: r.exists || '', reason: redact(r.reason || '').text, flags });
+      exists, reason: redact(r.reason || '').text, flags });
   }
   const seen = new Set(out.map(o => o.id));
   for (const it of items) {
@@ -381,6 +408,7 @@ function main() {
     const items = prepareItems(readJSON(bundleFile, []), date);
     writeJSON(path.join(dir, 'items.json'), items);
     writeJSON(path.join(dir, 'context.json'), buildContext());
+    writeJSON(path.join(dir, 'filed.json'), buildFiled());
     console.log(`${items.length} items`);
   } else if (cmd === 'evidence') {
     const [dir] = rest;
@@ -395,7 +423,7 @@ function main() {
     const items = readJSON(path.join(dir, 'items.json'), []);
     const routes = readJSON(path.join(dir, 'routes.json'), null);
     if (!Array.isArray(routes)) { console.error('routes.json missing or not a JSON array'); process.exit(1); }
-    const c = checkRoutes(items, routes, readJSON(path.join(dir, 'context.json'), null), readJSON(path.join(dir, 'gcheck.json'), fs.existsSync(path.join(dir, 'evidence.json')) ? [] : null), readJSON(path.join(dir, 'evidence.json'), null));
+    const c = checkRoutes(items, routes, readJSON(path.join(dir, 'context.json'), null), readJSON(path.join(dir, 'gcheck.json'), fs.existsSync(path.join(dir, 'evidence.json')) ? [] : null), readJSON(path.join(dir, 'evidence.json'), null), readJSON(path.join(dir, 'filed.json'), null));
     writeJSON(path.join(dir, 'checked.json'), c);
     console.log(`${c.outcomes.length} outcomes; problems: ${c.problems.length ? c.problems.join('; ') : 'none'}`);
   } else if (cmd === 'record') {
