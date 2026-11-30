@@ -15,7 +15,8 @@
 // Read-only. Never opens anything under a Confidential folder, a personal phone note, the phone-notes
 // database, or Daily Standard reflections. It does not run any hook (the health check can start a sync).
 //
-//   node harness-map.mjs [--out <note.md>] [--json] [--public]
+//   node harness-map.mjs [--out <note.md>] [--html <page.html>] [--json] [--public]
+//     --html     the same graph drawn as one page: four columns, every wire with its file and line, gaps marked
 //     --public   leaves out vault paths and workstream names (counts only), for sharing
 // What it cannot see is printed in the note: cloud schedules, Windows Task Scheduler state, what a model
 // chose to read in a session (missed inference needs session traces, not a file map).
@@ -23,6 +24,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderHtml } from './harness-map-html.mjs';
 
 const E = process.env;
 const HOME = E.HARNESS_MAP_HOME || E.HOME;
@@ -326,25 +328,27 @@ const ev = (file, n, line) => `${tilde(file).replace(tilde(real(REPO)) + '/', ''
 const writers = (g, id) => g.jobs.filter((j) => j.touch.has(id) && /w/.test(j.touch.get(id).dir));
 export function gaps(g) {
   const out = [];
-  const add = (rule, title, what, evidence, n = 1) => out.push({ rule, title, what, evidence: evidence.filter(Boolean), n });
+  // nodes: the things on the drawn map this gap points at (job:<id>, store:<id>, ext:<name>), for --html.
+  const add = (rule, title, what, evidence, n = 1, nodes = []) => out.push({ rule, title, what, evidence: evidence.filter(Boolean), n, nodes });
 
   // 1. Every check runs inside the laptop's Linux, and nothing outside it alerts when that is down.
   const inside = [...g.jobs.filter((j) => /health|watchdog/i.test(j.id)), ...g.start.map((h) => ({ id: basename(h.script), where: 'session start', command: h.command }))];
   if (inside.length && !g.out.winAlerts) add('watchdog-inside', 'Every health check runs inside the thing it watches',
     `${inside.length} checks run inside the laptop's Linux (${inside.map((j) => j.id).join(', ')}). ${g.out.win.length} Windows task(s) are declared in the repo and none of their scripts sends an alert, and no cloud task checks the laptop. If Linux is down, nothing says so.`,
-    [...g.jobs.filter((j) => j.where.includes('crontab')).map((j) => `crontab: ${j.when} ${tilde(j.command)}`), ...g.out.win.map((w) => ev(w.file, 1, `Windows task "${w.name}": no alert call in windows/`))]);
+    [...g.jobs.filter((j) => j.where.includes('crontab')).map((j) => `crontab: ${j.when} ${tilde(j.command)}`), ...g.out.win.map((w) => ev(w.file, 1, `Windows task "${w.name}": no alert call in windows/`))],
+    1, [...g.jobs.filter((j) => /health|watchdog/i.test(j.id)).map((j) => 'job:' + j.id), ...g.out.win.map((w) => 'ext:' + w.name)]);
 
   // 2. Scheduled in the cloud, and no local check looks at whether it ran.
   const unchecked = g.out.cloud.filter((c) => !c.check);
   if (unchecked.length) add('cloud-unchecked', 'Cloud tasks that no local check watches',
     `${unchecked.length} of ${g.out.cloud.length} cloud task(s) named in the instruction files have no session-start check for a missed run: ${unchecked.map((c) => `"${c.name}"`).join(', ')}. If one stops, the first sign is its output going missing.`,
-    unchecked.map((c) => ev(c.file, c.n, 'named here; no check names it')), unchecked.length);
+    unchecked.map((c) => ev(c.file, c.n, 'named here; no check names it')), unchecked.length, unchecked.map((c) => 'ext:' + c.name));
 
   // 3. Channels where his words or a reply can arrive, with no scheduled job reading them.
   const dead = CHANNELS.map((id) => INTERFACES.find((i) => i.id === id)).filter((c) => !g.jobs.some((j) => j.touch.has(c.id)));
   if (dead.length) add('channel-no-reader', 'Channels no scheduled job reads',
     `${dead.map((c) => c.name).join('; ')}. A reply there reaches the record only when a session goes and looks. (The channel list is declared by hand in the script; the check is derived.)`,
-    dead.map((c) => `${c.name}: no job's files hold a call that reads it`), dead.length);
+    dead.map((c) => `${c.name}: no job's files hold a call that reads it`), dead.length, dead.map((c) => 'store:' + c.id));
 
   // 4. Code-only jobs that produce what he reads, sitting beside prose rules the code cannot read.
   const beside = [];
@@ -356,7 +360,7 @@ export function gaps(g) {
   }
   if (beside.length) add('code-beside-rules', 'Scripts that write what he reads, beside rules they cannot read',
     `${beside.length} scheduled job(s) run a script with no model in a folder whose rules are prose. The rules reach a session that opens that folder, not the script: a rule is in force there only if someone coded it, and only a test keeps it there.`,
-    beside.map((b) => `${b.j.id} runs ${tilde(b.f)}; rules file ${tilde(b.rules)} (${words(read(b.rules))} words); test file beside it: ${b.tests.join(', ') || 'none'}; the script ${b.cites ? 'cites the rules file in a comment' : 'never names the rules file'}`), beside.length);
+    beside.map((b) => `${b.j.id} runs ${tilde(b.f)}; rules file ${tilde(b.rules)} (${words(read(b.rules))} words); test file beside it: ${b.tests.join(', ') || 'none'}; the script ${b.cites ? 'cites the rules file in a comment' : 'never names the rules file'}`), beside.length, beside.map((b) => 'job:' + b.j.id));
 
   // 5. Work owned by Claude that nothing scheduled picks up.
   if (g.ds) {
@@ -367,7 +371,7 @@ export function gaps(g) {
     const quiet = worker && worker.log ? read(join(HOME, '.claude/hooks', worker.log)).trim().split('\n').slice(-7).filter((l) => /nothing marked/.test(l)).length : null;
     if (mine.length && auto.length === 0) add('claude-items-unworked', 'Work owned by Claude that nothing scheduled picks up',
       `${mine.length} open work items are owned by Claude; ${auto.length} are marked for the nightly worker; ${old.length} are older than 14 days. They move only when a session picks one up.`,
-      [`ds backlog: ${mine.length} open with owner Claude, ${auto.length} with auto=yes`, worker ? `nightly worker log (${worker.log}): "nothing marked" on ${quiet} of its last 7 lines` : 'no nightly worker job found'], 1);
+      [`ds backlog: ${mine.length} open with owner Claude, ${auto.length} with auto=yes`, worker ? `nightly worker log (${worker.log}): "nothing marked" on ${quiet} of its last 7 lines` : 'no nightly worker job found'], 1, [worker ? 'job:' + worker.id : null, 'store:ds'].filter(Boolean));
   }
 
   // 6. Files an always-loaded rule says to read, that nothing loads.
@@ -400,13 +404,13 @@ export function gaps(g) {
   }
   if (orphans.length) add('written-not-read', 'Notes a job writes that no other job reads',
     `${orphans.length} note(s) are written on a schedule and read by no other job and no session-start hook. What is in them reaches the work only if he opens the note, or a session remembers to.`,
-    orphans.map((o) => `${o.s.name} — written by ${o.w.map((j) => j.id).join(', ')}; ${o.bySkill.length ? `named in skill ${o.bySkill.join(', ')}` : 'named in no skill'}; ${o.byRule.length ? `named in ${o.byRule.length} instruction file(s)` : 'named in no instruction file'}`), orphans.length);
+    orphans.map((o) => `${o.s.name} — written by ${o.w.map((j) => j.id).join(', ')}; ${o.bySkill.length ? `named in skill ${o.bySkill.join(', ')}` : 'named in no skill'}; ${o.byRule.length ? `named in ${o.byRule.length} instruction file(s)` : 'named in no instruction file'}`), orphans.length, orphans.map((o) => 'store:' + o.s.id));
 
   // 8. Scheduled jobs with no check at session start.
   const silent = g.jobs.filter((j) => j.enabled && !j.check);
   if (silent.length) add('job-no-check', 'Scheduled jobs that can stop without a warning',
     `${silent.length} of ${g.jobs.filter((j) => j.enabled).length} enabled jobs are not named by any session-start check: if one stops, nothing says so.`,
-    silent.map((j) => `${j.id} (${j.when}): its log or unit name does not appear in the session-start hooks`), silent.length);
+    silent.map((j) => `${j.id} (${j.when}): its log or unit name does not appear in the session-start hooks`), silent.length, silent.map((j) => 'job:' + j.id));
 
   // 9. Workstreams nothing scheduled brings new input to.
   if (g.ds) {
@@ -484,11 +488,14 @@ function diagram(title, rows) {
 }
 const sides = (g, id) => ({ name: g.stores.get(id).name, left: g.jobs.filter((j) => j.touch.has(id) && /w/.test(j.touch.get(id).dir)).map((j) => j.id), right: g.jobs.filter((j) => j.touch.has(id) && /r|m/.test(j.touch.get(id).dir)).map((j) => j.id) });
 const DIRW = { r: 'reads', w: 'writes', rw: 'reads and writes', m: 'mentions' };
-export function render(g, { pub = false, date = null } = {}) {
-  // --public: no vault paths, note titles, project folder names or workstream names.
+// --public: no vault paths, note titles, project folder names or workstream names.
+function makeMask(pub) {
   const vp = `(?:${rx(VAULT)}|${rx(tilde(VAULT))})`;
-  const mask = (t) => (!pub ? t : t.replace(new RegExp(vp + '/[^`|\\n]*?\\.(?:md|py|xlsx)', 'g'), 'vault:…').replace(new RegExp(vp + '(/[^\\s`;,)|]*)?', 'g'), 'vault:…')
+  return (t) => (!pub ? t : t.replace(new RegExp(vp + '/[^`|\\n]*?\\.(?:md|py|xlsx)', 'g'), 'vault:…').replace(new RegExp(vp + '(/[^\\s`;,)|]*)?', 'g'), 'vault:…')
     .replace(/Vault note: .+?(?= — written| \(dated\)|;|\||$)/gm, 'a vault note').replace(/vault folder [^|\n]*/g, 'vault folder …').replace(/~\/projects\/active\/[\w./-]+/g, '~/projects/active/…').replace(/rules file of [^;|]+/g, 'rules file of a folder'));
+}
+export function render(g, { pub = false, date = null } = {}) {
+  const mask = makeMask(pub);
   const L = [];
   const day = date || new Date(NOW).toLocaleDateString('en-CA');
   const sname = (id) => (pub && g.stores.get(id).kind === 'note' ? 'a vault note' : g.stores.get(id).name);
@@ -571,11 +578,59 @@ export function render(g, { pub = false, date = null } = {}) {
   return L.join('\n').replace(/\n{3,}/g, '\n\n') + '\n';
 }
 
+// ---------- the drawn map (--html): the same graph as plain data, for tools/harness-map-html.mjs ----------
+// Four columns, left to right: what comes in, what runs on a schedule, what is kept, what reaches him.
+// Every edge carries the file and line that show it, so a reviewer can check any wire.
+export function graphData(g, { pub = false, date = null } = {}) {
+  const mask = makeMask(pub);
+  const COL = { input: 0, note: 2, vault: 2, state: 2, db: 2, tohim: 3 };
+  // Ids carry note paths; the public version swaps them for opaque ones.
+  const ids = new Map(); const nid = (id) => (!pub || !id.startsWith('store:') ? id : ids.get(id) || ids.set(id, `store:${ids.size + 1}`).get(id));
+  const flags = new Map();
+  g.gaps.forEach((x, i) => { for (const n of x.nodes || []) flags.set(nid(n), [...(flags.get(nid(n)) || []), i]); });
+  let k = 0; const pubName = new Map();
+  const sname = (s) => (pub && s.kind === 'note' ? (pubName.get(s.id) || pubName.set(s.id, `Vault note ${++k}`).get(s.id)) : mask(s.name).replace(/^Vault (note|folder): /, ''));
+  const nodes = []; const edges = [];
+  const stores = new Map(g.stores);
+  for (const c of CHANNELS) if (!stores.has(c)) { const i = INTERFACES.find((x) => x.id === c); stores.set(c, { id: i.id, name: i.name, kind: i.kind }); }
+  for (const s of stores.values()) nodes.push({ id: nid('store:' + s.id), col: COL[s.kind] ?? 2, kind: s.kind, label: sname(s), path: pub || !s.path ? null : mask(s.path) });
+  for (const j of g.jobs) {
+    nodes.push({ id: 'job:' + j.id, col: 1, kind: 'job', label: j.id, desc: j.desc || '', when: j.when.replace(/\*-\*-\* /g, ''), enabled: j.enabled, where: j.where,
+      model: j.model ? (j.models.join(', ') || 'yes') : 'none', check: j.check || null, script: mask(tilde(j.script)) });
+    for (const [id, t] of j.touch) edges.push({ job: 'job:' + j.id, store: nid('store:' + id), dir: t.dir, ev: t.ev.map((e) => ({ at: `${mask(tilde(e.file))}:${e.n}`, dir: DIRW[e.dir], line: pub ? '' : e.line })) });
+  }
+  for (const w of g.out.win) nodes.push({ id: 'ext:' + w.name, col: 1, kind: 'windows', label: w.name, desc: 'Windows Task Scheduler task, declared in the repo', when: 'set in Windows', model: 'none', check: null, script: mask(tilde(w.file)), enabled: true });
+  for (const c of g.out.cloud) nodes.push({ id: 'ext:' + c.name, col: 1, kind: 'cloud', label: c.name, desc: 'Cloud scheduled task, named in the instruction files', when: 'set in the cloud', model: 'yes', check: c.check ? 'named at session start' : null, script: `${mask(tilde(c.file))}:${c.n}`, enabled: true });
+  for (const n of nodes) n.flags = flags.get(n.id) || [];
+  const every = g.loaded.filter((r) => r.where === 'every session');
+  return {
+    date: date || new Date(NOW).toLocaleDateString('en-CA'), generated: new Date(NOW).toISOString(), pub,
+    files: new Set(g.jobs.flatMap((j) => [...j.files.keys()])).size,
+    summary: { jobs: g.jobs.filter((j) => j.enabled).length, startHooks: g.start.length, hooks: g.hooks.length, everyWords: every.reduce((a, r) => a + r.words, 0), win: g.out.win.length, cloud: g.out.cloud.length },
+    counts: g.counts,
+    gaps: g.gaps.map((x) => ({ rule: x.rule, title: x.title, n: x.n, what: mask(x.what), evidence: pub && x.rule === 'stream-no-feed' ? ['left out of the public version (workstream names)'] : x.evidence.map(mask), nodes: (x.nodes || []).map(nid),
+      failure: KNOWN_FAILURES.filter((f) => f.rule === x.rule).map((f) => ({ what: f.what, caught: f.caught })) })),
+    failures: KNOWN_FAILURES.map((f) => ({ what: f.what, why: f.why, shown: f.caught === 'no' ? 'No' : g.gaps.some((x) => x.rule === f.rule) ? (f.caught === 'yes' ? 'Yes' : 'In part') : 'Check exists, found nothing today' })),
+    loaded: g.loaded.filter((r) => !/MEMORY\.md$/.test(r.file)).map((r) => ({ file: mask(tilde(r.file)), words: r.words, where: mask(r.where) })).sort((a, b) => (b.where === 'every session') - (a.where === 'every session') || b.words - a.words),
+    memory: { files: g.loaded.filter((r) => /MEMORY\.md$/.test(r.file)).length, words: g.loaded.filter((r) => /MEMORY\.md$/.test(r.file)).reduce((a, r) => a + r.words, 0) },
+    startHooks: g.start.map((h) => basename(h.script)),
+    nodes, edges,
+  };
+}
+
 function main() {
   const args = process.argv.slice(2);
   const g = build();
   if (args.includes('--json')) {
     console.log(JSON.stringify({ counts: g.counts, gaps: g.gaps, jobs: g.jobs.map((j) => ({ id: j.id, when: j.when, enabled: j.enabled, model: j.model, models: j.models, check: j.check, files: [...j.files.keys()].map(tilde), touches: [...j.touch].map(([id, t]) => ({ store: g.stores.get(id).name, dir: DIRW[t.dir], evidence: t.ev.map((e) => `${tilde(e.file)}:${e.n}`) })) })) }, null, 1));
+    return;
+  }
+  const h = args.indexOf('--html');
+  if (h >= 0) {
+    const file = args[h + 1];
+    const data = graphData(g, { pub: args.includes('--public'), date: (/\d{4}-\d\d-\d\d/.exec(basename(file || '')) || [null])[0] });
+    writeFileSync(file, renderHtml(data));
+    console.log(`wrote ${file}: ${data.nodes.length} nodes, ${data.edges.length} edges, ${data.gaps.length} gaps`);
     return;
   }
   const o = args.indexOf('--out');

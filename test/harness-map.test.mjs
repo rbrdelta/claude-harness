@@ -156,3 +156,19 @@ test('harness map: --public leaves out vault paths, note titles and workstream n
   for (const s of ['Alpha report', 'Gamma log', 'secretstream', sb.path('vault'), 'Meta/Big.md']) assert.ok(!pub.includes(s), s);
   assert.ok(sb.map().out.includes('Gamma log'));
 });
+
+test('harness map: --html draws the same graph as one page; every gap points at boxes that exist; --public hides names', () => {
+  const sb = setup();
+  const page = (args) => { const f = sb.path('out.html'); const r = sb.map('--html', f, ...args); assert.equal(r.code, 0, r.err); const h = sb.read('out.html'); return { h, d: JSON.parse(h.split('<script type="application/json" id="data">')[1].split('</script>')[0]) }; };
+  const { h, d } = page([]);
+  assert.ok(!h.includes('SECRETWORD'));
+  for (const id of ['alpha', 'beta', 'gamma', 'epsilon']) assert.ok(d.nodes.some((n) => n.id === 'job:' + id), id);
+  assert.ok(d.nodes.some((n) => n.id === 'store:gmail' && n.col === 0), 'a channel no job reads is still drawn');
+  const ids = new Set(d.nodes.map((n) => n.id));
+  for (const g of d.gaps) for (const n of g.nodes) assert.ok(ids.has(n), `${g.rule} points at ${n}`);
+  assert.ok(d.nodes.find((n) => n.id === 'job:gamma').flags.length > 0);
+  const e = d.edges.find((x) => x.job === 'job:beta' && x.store.includes('Alpha report'));
+  assert.equal(e.dir, 'r'); assert.ok(e.ev[0].at.endsWith('beta.sh:3') && e.ev[0].line.startsWith('cat '), JSON.stringify(e.ev[0]));
+  const pub = page(['--public']).h;
+  for (const s of ['Alpha report', 'Gamma log', 'secretstream', sb.path('vault')]) assert.ok(!pub.includes(s), s + ': ' + pub.slice(Math.max(0, pub.indexOf(s) - 200), pub.indexOf(s) + 60));
+});
