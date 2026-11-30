@@ -488,6 +488,45 @@ function diagram(title, rows) {
 }
 const sides = (g, id) => ({ name: g.stores.get(id).name, left: g.jobs.filter((j) => j.touch.has(id) && /w/.test(j.touch.get(id).dir)).map((j) => j.id), right: g.jobs.filter((j) => j.touch.has(id) && /r|m/.test(j.touch.get(id).dir)).map((j) => j.id) });
 const DIRW = { r: 'reads', w: 'writes', rw: 'reads and writes', m: 'mentions' };
+// One small diagram per gap, built from the boxes the gap points at: a job with what it reads on the left and
+// what it writes on the right; a note with who writes it and the reader it lacks; a channel or a task with
+// what is missing. Red = the thing in the gap, dashed = what is not there. Sized for a phone.
+function gapDiagram(g, x, sname) {
+  const ns = x.nodes || []; if (!ns.length) return '';
+  const short = (t) => mlabel(t).replace(/^Laptop state: /, 'state: ').slice(0, 30);
+  const box = (list) => [...new Set(list.map(short))].slice(0, 5).join('<br/>') + (new Set(list).size > 5 ? `<br/>and ${new Set(list).size - 5} more` : '');
+  const L = ['```mermaid', 'flowchart LR']; const red = []; const none = []; let k = 0; const id = () => 'g' + k++;
+  const lack = (from, text) => { const b = id(); L.push(`  ${b}["${text}"]`, `  ${from} -.-x ${b}`); none.push(b); };
+  if (x.rule === 'claude-items-unworked') {
+    const m = /^(\d+) open work items.*?; (\d+) are marked/.exec(x.what) || [];
+    L.push(`  a["${m[1] || '?'} open work items owned by Claude"]`, '  b["backlog-worker, nightly"]', `  a -.-x|${m[2] || 0} marked for it| b`); red.push('a');
+  } else for (const n of ns.slice(0, 6)) {
+    const type = n.slice(0, n.indexOf(':')); const key = n.slice(n.indexOf(':') + 1); const me = id();
+    if (type === 'job') {
+      const j = g.jobs.find((y) => y.id === key); if (!j) continue;
+      const ins = [...j.touch].filter(([, t]) => t.dir !== 'w').map(([sid]) => sname(sid)); const outs = [...j.touch].filter(([, t]) => /w/.test(t.dir)).map(([sid]) => sname(sid));
+      L.push(`  ${me}["${j.id}"]`); red.push(me);
+      if (ins.length) { const a = id(); L.push(`  ${a}["${box(ins)}"]`, `  ${a} --> ${me}`); }
+      if (outs.length) { const b = id(); L.push(`  ${b}["${box(outs)}"]`, `  ${me} --> ${b}`); }
+      if (x.rule === 'job-no-check') lack(me, 'no warning at session start');
+      if (x.rule === 'code-beside-rules') lack(me, 'rules file beside it, prose only');
+    } else if (type === 'store') {
+      const s = g.stores.get(key) || INTERFACES.find((i) => i.id === key) || { name: key };
+      L.push(`  ${me}["${short(g.stores.has(key) ? sname(key) : s.name)}"]`); red.push(me);
+      const w = g.stores.has(key) ? writers(g, key).map((j) => j.id) : [];
+      if (w.length) { const a = id(); L.push(`  ${a}["${box(w)}"]`, `  ${a} --> ${me}`); }
+      lack(me, x.rule === 'channel-no-reader' ? 'no job reads it' : 'no other job reads it');
+    } else if (type === 'ext') {
+      L.push(`  ${me}["${short(key)}"]`); red.push(me);
+      lack(me, x.rule === 'watchdog-inside' ? 'sends no alert' : 'no local check');
+    }
+  }
+  if (ns.length > 6) { L.push(`  more["and ${ns.length - 6} more, see evidence"]`); none.push('more'); }
+  L.push('  classDef gap stroke:#dc3c3d,stroke-width:3px', '  classDef none stroke-dasharray:4 3', `  class ${red.join(',')} gap`);
+  if (none.length) L.push(`  class ${none.join(',')} none`);
+  L.push('```', '');
+  return L.join('\n');
+}
 // --public: no vault paths, note titles, project folder names or workstream names.
 function makeMask(pub) {
   const vp = `(?:${rx(VAULT)}|${rx(tilde(VAULT))})`;
@@ -507,7 +546,7 @@ export function render(g, { pub = false, date = null } = {}) {
   L.push('**How direction is decided:** a call with a known direction (for example `ds task-add` writes, `ds backlog` reads) is certain. For a vault note, the wording on the line decides (writes, reads, or both); where the line says neither, the edge is listed as "mentions".', '');
 
   L.push('## The short version', '', `${g.jobs.filter((j) => j.enabled).length} jobs run on a schedule and ${g.start.length} hooks run at every session start. ${g.counts['Words loaded into every session (global instructions)'].toLocaleString('en-US')} words of rules load into every session. The script found ${g.gaps.length} kinds of gap; the first ${g.gaps.filter((x) => KNOWN_FAILURES.some((k) => k.rule === x.rule)).length} each explain a failure already on record:`, '');
-  g.gaps.forEach((x, i) => L.push(`${i + 1}. ${x.title}${x.n > 1 ? ` (${x.n})` : ''}`));
+  g.gaps.forEach((x, i) => L.push(`${i + 1}. [[#${i + 1}. ${x.title}|${x.title}]]${x.n > 1 ? ` (${x.n})` : ''}`));
   L.push('', 'Sections 1 to 6 are the map. Section 7 is the gaps with their evidence. Section 8 says what a map like this cannot show. Section 10 is the before-numbers for the trim. Jobs appear in the diagrams under their timer names; section 4 says what each one is.', '');
 
   // 1. Overview
@@ -553,10 +592,10 @@ export function render(g, { pub = false, date = null } = {}) {
   L.push('## 7. Gaps, ranked', '', 'Each gap is a check the script runs. Gaps that explain a failure on record come first. Nothing here has been fixed: this is the list to decide from.', '');
   g.gaps.forEach((x, i) => {
     const f = KNOWN_FAILURES.filter((k) => k.rule === x.rule);
-    L.push(`### ${i + 1}. ${x.title}`, '', mask(x.what), '');
+    L.push(`### ${i + 1}. ${x.title}`, '', mask(x.what), '', mask(gapDiagram(g, x, sname)));
     if (f.length) L.push(`Failure on record it explains: ${f.map((k) => `${k.what} (${k.caught === 'yes' ? 'shown by this check' : 'shown in part'})`).join('; ')}.`, '');
     if (pub && x.rule === 'stream-no-feed') { L.push('Evidence: left out of the public version (workstream names).', ''); return; }
-    L.push('Evidence:', ...x.evidence.slice(0, 14).map((e) => `- ${mask(e)}`), ...(x.evidence.length > 14 ? [`- and ${x.evidence.length - 14} more`] : []), '');
+    L.push(`> [!note]- Evidence (${x.evidence.length})`, ...x.evidence.slice(0, 14).map((e) => `> - ${mask(e)}`), ...(x.evidence.length > 14 ? [`> - and ${x.evidence.length - 14} more`] : []), '');
   });
 
   // 8. Known failures
